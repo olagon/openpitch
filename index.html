@@ -520,7 +520,7 @@
             </div>
             <div class="flex flex-wrap items-center justify-center gap-2 text-xs">
               <button id="singWaitBtn" type="button" class="choice is-on touch-target px-3 font-semibold">Wait for me</button>
-              <button id="singGuideBtn" type="button" class="choice is-on touch-target px-3 font-semibold">Guide tones</button>
+              <button id="singMelodyBtn" type="button" class="choice is-on touch-target px-3 font-semibold">♪ Melody</button>
               <div class="inline-flex items-center gap-1">
                 <button data-speed="0.5" type="button" class="choice touch-target px-2.5 font-semibold">½×</button>
                 <button data-speed="0.75" type="button" class="choice touch-target px-2.5 font-semibold">¾×</button>
@@ -532,7 +532,7 @@
                 <button id="singKeyUp" type="button" class="choice touch-target px-3 font-semibold" aria-label="Key up">+</button>
               </div>
             </div>
-            <p class="text-center text-[11px] text-muted">Guide tones play at the start of each line, or when you're stuck. Headphones keep the mic from hearing them.</p>
+            <p class="text-center text-[11px] text-muted">♪ Melody plays each note as it reaches the line; tap it to turn the tune off or on at any time. Turn off Wait for me to sing along in real time. Headphones work best.</p>
           </div>
         </div>
 
@@ -959,6 +959,15 @@
           oscTri.start(now);
           oscSine.stop(now + duration + 0.03);
           oscTri.stop(now + duration + 0.03);
+          return {
+            stop() {
+              const t = ctx.currentTime;
+              masterGain.gain.cancelScheduledValues(t);
+              masterGain.gain.setTargetAtTime(0.0001, t, 0.02);
+              oscSine.stop(t + 0.12);
+              oscTri.stop(t + 0.12);
+            }
+          };
         } catch (err) {
           showBanner(`Audio playback error: ${err.message}`);
         }
@@ -1393,7 +1402,7 @@
       const singCtx = singCanvas.getContext('2d');
       const sing = {
         song: null, notes: [], total: 0, t: 0, idx: 0, shift: 0, speed: 1,
-        wait: true, guide: true, playing: false, done: false,
+        wait: true, melody: true, voice: null, playing: false, done: false,
         last: 0, ignoreUntil: 0, guidedIdx: -1, stuckSince: 0, noteSince: 0, user: null, inTune: false, trail: [], lyricKey: ''
       };
 
@@ -1449,6 +1458,7 @@
 
       function closeSong() {
         pauseSong();
+        setEchoCancel(false);
         sing.song = null;
         document.getElementById('singPlayer').classList.add('hidden');
         document.getElementById('singPicker').classList.remove('hidden');
@@ -1456,6 +1466,7 @@
       }
 
       function resetSong() {
+        stopMelody();
         const { notes, total } = parseMelody(sing.song.melody);
         Object.assign(sing, { notes, total, t: -leadBeats(), idx: 0, playing: false, done: false, guidedIdx: -1, trail: [], lyricKey: '' });
         document.getElementById('singSummary').classList.add('hidden');
@@ -1467,14 +1478,39 @@
         unlockAudioContextSync();
         if (!audioState.isRunning && !(await startMicrophone())) return;
         if (sing.done) resetSong();
+        setEchoCancel(sing.melody);
         sing.playing = true;
         sing.last = performance.now();
+        playMelodyNote();
         updatePlayBtn();
       }
 
       function pauseSong() {
         sing.playing = false;
+        stopMelody();
         updatePlayBtn();
+      }
+
+      function stopMelody() {
+        if (sing.voice) sing.voice.stop();
+        sing.voice = null;
+      }
+
+      // Play the current note from where the song is now to the end of the note
+      function playMelodyNote() {
+        stopMelody();
+        const n = currentNote();
+        if (!n || !sing.melody || !sing.playing) return;
+        const secs = (n.start + n.dur - sing.t) * spb() - 0.04; // tiny gap so repeated notes re-start
+        if (secs > 0.08) sing.voice = playReferenceTone(n.midi + sing.shift, secs, 0.75);
+      }
+
+      // Echo cancellation lets the mic ignore the melody coming out of the speaker
+      function setEchoCancel(on) {
+        const track = audioState.stream && audioState.stream.getAudioTracks()[0];
+        if (track && track.applyConstraints) {
+          track.applyConstraints({ echoCancellation: on, noiseSuppression: false, autoGainControl: false }).catch(() => {});
+        }
       }
 
       function updatePlayBtn() {
@@ -1500,6 +1536,7 @@
 
       function finishSong() {
         sing.playing = false;
+        stopMelody();
         sing.done = true;
         updatePlayBtn();
         const s = sing.song;
@@ -1536,21 +1573,20 @@
 
         if (sing.playing) {
           if (n) {
-            // Guide tone at the start of each line, and again if you're stuck on a note
-            const cue = () => {
-              playReferenceTone(target, 0.45, 0.8);
-              sing.ignoreUntil = now + 450; // don't mistake the guide tone for the singer
-            };
+            // Melody: each note sounds for its length as it reaches the line
             if (sing.guidedIdx !== sing.idx) {
               sing.guidedIdx = sing.idx;
               sing.stuckSince = now;
               sing.noteSince = now;
-              if (sing.guide && (sing.idx === 0 || sing.notes[sing.idx - 1].lineEnd)) cue();
+              playMelodyNote();
             }
+            // Stuck while waiting: play the note again as a reminder
             if (sing.inTune) sing.stuckSince = now;
-            else if (sing.guide && sing.wait && now - sing.stuckSince > 2000) {
-              cue();
-              sing.stuckSince = now + 1500;
+            else if (sing.melody && sing.wait && now - sing.stuckSince > 2500) {
+              stopMelody();
+              sing.voice = playReferenceTone(target, 0.9, 0.75);
+              sing.ignoreUntil = now + 900; // don't mistake the reminder for the singer
+              sing.stuckSince = now + 1000;
             }
             if (now >= sing.ignoreUntil && now - sing.noteSince > 250) { // 250 ms to react to a new note
               n.spent += dt;
@@ -2222,7 +2258,13 @@
           e.currentTarget.classList.toggle('is-on', sing[key]);
         });
         toggle('singWaitBtn', 'wait');
-        toggle('singGuideBtn', 'guide');
+        document.getElementById('singMelodyBtn').addEventListener('click', (e) => {
+          sing.melody = !sing.melody;
+          e.currentTarget.classList.toggle('is-on', sing.melody);
+          setEchoCancel(sing.melody);
+          if (sing.melody) playMelodyNote();
+          else stopMelody();
+        });
         document.querySelectorAll('[data-speed]').forEach((b) => b.addEventListener('click', () => {
           sing.speed = Number(b.dataset.speed);
           document.querySelectorAll('[data-speed]').forEach((o) => o.classList.toggle('is-on', o === b));
